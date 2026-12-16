@@ -324,6 +324,8 @@ func PerformSearch(originalUrl string, seatBookerFunction string) (string, bool)
 
 	// Step 2: Search loop using direct API
 	for {
+		auth = reloginIfExpiring(auth, originalUrl)
+
 		log.Printf("Search attempt %d...", attemptNo+1)
 		log.Println("Search Url: " + createAltUrl(originalUrl, searchAltUrl, attemptNo, originalUrl, altUrl))
 
