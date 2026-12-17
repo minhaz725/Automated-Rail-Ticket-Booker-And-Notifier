@@ -2,9 +2,12 @@ package search
 
 import (
 	"Rail-Ticket-Notifier/internal/arguments"
+	"Rail-Ticket-Notifier/internal/models"
 	"Rail-Ticket-Notifier/internal/notifier"
+	"Rail-Ticket-Notifier/utils"
 	"Rail-Ticket-Notifier/utils/constants"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"github.com/PuerkitoBio/goquery"
@@ -16,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,37 +27,135 @@ import (
 	"time"
 )
 
-type CapturedAuth struct {
-	Authorization string
-	DeviceId      string
-	DeviceKey     string
-	UserAgent     string
+const authCacheDir = "Rail-Ticket-Notifier"
+
+func getAuthCachePath() (string, error) {
+	index := arguments.INSTANCE_INDEX
+	if index < 1 || index > 10 {
+		index = 1
+	}
+	port := 9221 + index
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(cacheDir, authCacheDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	fileName := fmt.Sprintf("auth-cache-%d-port-%d.json", index, port)
+	return filepath.Join(dir, fileName), nil
 }
 
-type TrainResponse struct {
-	Data struct {
-		Trains []Train `json:"trains"`
-	} `json:"data"`
+func decodeJWTClaims(auth *models.CapturedAuth) {
+	token := auth.Authorization
+	if strings.HasPrefix(token, "Bearer ") {
+		token = token[7:]
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return
+	}
+	payload := parts[1]
+	// Add padding if needed
+	switch len(payload) % 4 {
+	case 2:
+		payload += "=="
+	case 3:
+		payload += "="
+	}
+	decoded, err := base64.URLEncoding.DecodeString(payload)
+	if err != nil {
+		log.Printf("Failed to decode JWT payload: %v", err)
+		return
+	}
+	var claims struct {
+		DisplayName string `json:"display_name"`
+		Exp         int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(decoded, &claims); err != nil {
+		log.Printf("Failed to parse JWT claims: %v", err)
+		return
+	}
+	if claims.DisplayName != "" {
+		auth.DisplayName = claims.DisplayName
+	}
+	if claims.Exp > 0 {
+		t := time.Unix(claims.Exp, 0)
+		auth.ExpiresAt = t.Format("2 Jan 2006, 3:04 PM")
+	}
 }
 
-type Train struct {
-	TripNumber    string     `json:"trip_number"`
-	DepartureTime string     `json:"departure_date_time"`
-	ArrivalTime   string     `json:"arrival_date_time"`
-	SeatTypes     []SeatType `json:"seat_types"`
+func saveAuthToFile(auth *models.CapturedAuth) {
+	decodeJWTClaims(auth)
+	path, err := getAuthCachePath()
+	if err != nil {
+		log.Printf("Failed to get cache path: %v", err)
+		return
+	}
+	data, err := json.MarshalIndent(auth, "", "  ")
+	if err != nil {
+		log.Printf("Failed to marshal auth: %v", err)
+		return
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		log.Printf("Failed to save auth cache: %v", err)
+		return
+	}
+	log.Printf("Auth saved to cache: %s", path)
 }
 
-type SeatType struct {
-	Type       string `json:"type"`
-	Fare       string `json:"fare"`
-	SeatCounts struct {
-		Online  int `json:"online"`
-		Offline int `json:"offline"`
-	} `json:"seat_counts"`
+func loadAuthFromFile() *models.CapturedAuth {
+	path, err := getAuthCachePath()
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var auth models.CapturedAuth
+	if err := json.Unmarshal(data, &auth); err != nil {
+		log.Printf("Failed to parse auth cache: %v", err)
+		return nil
+	}
+	if auth.Authorization == "" {
+		return nil
+	}
+	return &auth
 }
 
-func CaptureAuthFromBrowser(searchUrl string) (*CapturedAuth, error) {
-	allocCtx, cancel := chromedp.NewRemoteAllocator(context.Background(), "http://127.0.0.1:9222")
+func validateAuth(auth *models.CapturedAuth) bool {
+	_, err := SearchTrainsAPI(auth, "Dhaka", "Chattogram", arguments.DATE, "S_CHAIR")
+	if err != nil {
+		log.Printf("Cached auth validation failed: %v", err)
+		return false
+	}
+	return true
+}
+
+// GetOrCaptureAuth tries to load cached auth from file first, validates it,
+// and falls back to browser capture if cache is missing or expired.
+func GetOrCaptureAuth(searchUrl string) (*models.CapturedAuth, error) {
+	if cached := loadAuthFromFile(); cached != nil {
+		log.Println("Found cached auth, validating...")
+		if validateAuth(cached) {
+			log.Println("Cached auth is valid!")
+			return cached, nil
+		}
+		log.Println("Cached auth expired, recapturing from browser...")
+	}
+
+	auth, err := CaptureAuthFromBrowser(searchUrl)
+	if err != nil {
+		return nil, err
+	}
+	saveAuthToFile(auth)
+	return auth, nil
+}
+
+func CaptureAuthFromBrowser(searchUrl string) (*models.CapturedAuth, error) {
+	allocCtx, cancel := chromedp.NewRemoteAllocator(context.Background(), utils.GetDebugChromeURL())
 	defer cancel()
 
 	ctx, cancel := chromedp.NewContext(allocCtx)
@@ -62,7 +164,7 @@ func CaptureAuthFromBrowser(searchUrl string) (*CapturedAuth, error) {
 	ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	auth := &CapturedAuth{}
+	auth := &models.CapturedAuth{}
 
 	chromedp.ListenTarget(ctx, func(ev interface{}) {
 		if e, ok := ev.(*network.EventRequestWillBeSent); ok {
@@ -109,7 +211,7 @@ func CaptureAuthFromBrowser(searchUrl string) (*CapturedAuth, error) {
 }
 
 // SearchTrainsAPI calls the API directly
-func SearchTrainsAPI(auth *CapturedAuth, from, to, date, seatClass string) (*TrainResponse, error) {
+func SearchTrainsAPI(auth *models.CapturedAuth, from, to, date, seatClass string) (*models.TrainResponse, error) {
 	url := fmt.Sprintf(
 		"https://railspaapi.shohoz.com/v1.0/web/bookings/search-trips-v2?from_city=%s&to_city=%s&date_of_journey=%s&seat_class=%s",
 		from, to, date, seatClass,
@@ -137,7 +239,7 @@ func SearchTrainsAPI(auth *CapturedAuth, from, to, date, seatClass string) (*Tra
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
 	}
 
-	var result TrainResponse
+	var result models.TrainResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, err
 	}
@@ -146,7 +248,7 @@ func SearchTrainsAPI(auth *CapturedAuth, from, to, date, seatClass string) (*Tra
 }
 
 // FindAvailableSeats checks for seats matching criteria, respecting both seat type AND train priority order
-func FindAvailableSeats(trains *TrainResponse, targetTrains []string, targetSeatTypes []string, minSeats uint) (string, string, int) {
+func FindAvailableSeats(trains *models.TrainResponse, targetTrains []string, targetSeatTypes []string, minSeats uint) (string, string, int) {
 	// Priority order: Train first, then Seat type
 	// So if you input trains: SUBORNO,SONAR and seats: S_CHAIR,SNIGDHA
 	// It will first try SUBORNO+S_CHAIR, then SUBORNO+SNIGDHA, then SONAR+S_CHAIR, then SONAR+SNIGDHA
@@ -157,8 +259,9 @@ func FindAvailableSeats(trains *TrainResponse, targetTrains []string, targetSeat
 					continue
 				}
 				for _, seat := range train.SeatTypes {
-					if seat.Type == targetType && seat.SeatCounts.Online >= int(minSeats) {
-						return train.TripNumber, seat.Type, seat.SeatCounts.Online
+					total := seat.SeatCounts.Online + seat.SeatCounts.Offline
+					if seat.Type == targetType && total >= int(minSeats) {
+						return train.TripNumber, seat.Type, total
 					}
 				}
 			}
@@ -173,10 +276,16 @@ func PerformSearch(originalUrl string, seatBookerFunction string) (string, bool)
 	_ = seatBookerFunction
 	rand.Seed(time.Now().UnixNano())
 
+	// Ensure Chrome is running (handles the case where SetupChrome was never
+	// called because the intro dialog is skipped / commented out).
+	if err := utils.EnsureChrome(); err != nil {
+		log.Fatalf("Failed to launch Chrome: %v", err)
+	}
+
 	messageBody := ""
 
 	// Setup browser context - KEEP THIS OPEN FOR THE ENTIRE SESSION
-	allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), constants.DEBUG_CHROME_URL)
+	allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), utils.GetDebugChromeURL())
 	browserCtx, cancelBrowser := chromedp.NewContext(allocCtx)
 
 	// Cleanup handler
@@ -195,11 +304,11 @@ func PerformSearch(originalUrl string, seatBookerFunction string) (string, bool)
 		os.Exit(0)
 	}()
 
-	// Step 1: Capture auth from browser
-	log.Println("Capturing auth from browser...")
-	auth, err := CaptureAuthFromBrowser(originalUrl)
+	// Step 1: Try cached auth first, fall back to browser capture
+	log.Println("Getting auth credentials...")
+	auth, err := GetOrCaptureAuth(originalUrl)
 	if err != nil {
-		log.Fatal("Failed to capture auth:", err)
+		log.Fatal("Failed to get auth:", err)
 	}
 
 	// Generate alt URL if needed
@@ -215,14 +324,20 @@ func PerformSearch(originalUrl string, seatBookerFunction string) (string, bool)
 
 	// Step 2: Search loop using direct API
 	for {
+		auth = reloginIfExpiring(auth, originalUrl)
+
 		log.Printf("Search attempt %d...", attemptNo+1)
 		log.Println("Search Url: " + createAltUrl(originalUrl, searchAltUrl, attemptNo, originalUrl, altUrl))
 
 		// Decide which FROM to use
 
 		currentFrom := arguments.FROM
+		//currentTo := arguments.TO
+		//currentDate := arguments.DATE
 		if searchAltUrl && attemptNo%2 == 1 {
-			currentFrom = "Biman Bandar"
+			currentFrom = "Biman_Bandar"
+			//currentTo = "Sylhet"
+			//currentDate = "28-Mar-2026"
 			_ = altUrl
 		}
 
@@ -235,6 +350,8 @@ func PerformSearch(originalUrl string, seatBookerFunction string) (string, bool)
 				auth, err = CaptureAuthFromBrowser(originalUrl)
 				if err != nil {
 					log.Printf("Failed to recapture auth: %v", err)
+				} else {
+					saveAuthToFile(auth)
 				}
 			}
 
@@ -247,8 +364,9 @@ func PerformSearch(originalUrl string, seatBookerFunction string) (string, bool)
 		log.Printf("Found %d trains", len(trains.Data.Trains))
 		for _, t := range trains.Data.Trains {
 			for _, s := range t.SeatTypes {
-				if s.SeatCounts.Online > 0 {
-					log.Printf("  %s - %s: %d seats", t.TripNumber, s.Type, s.SeatCounts.Online)
+				total := s.SeatCounts.Online + s.SeatCounts.Offline
+				if total > 0 {
+					log.Printf("  %s - %s: %d seats", t.TripNumber, s.Type, total)
 				}
 			}
 		}
@@ -292,7 +410,7 @@ func bookSeatsInExistingTab(ctx context.Context, trainName, seatClass, searchUrl
 	log.Println("Opening NEW TAB in debug Chrome...")
 
 	// Create new tab in debug Chrome via CDP
-	allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), constants.DEBUG_CHROME_URL)
+	allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), utils.GetDebugChromeURL())
 	bookingCtx, cancelBooking := chromedp.NewContext(allocCtx) // This creates a new tab
 
 	// Navigate via JS (not CDP navigate)
@@ -315,7 +433,7 @@ func bookSeatsInExistingTab(ctx context.Context, trainName, seatClass, searchUrl
 	// Wait for page to load with faster polling (200ms intervals)
 	log.Println("Waiting for page to load...")
 	var hasResults bool
-	maxWaitMs := 10000 // 10 seconds max
+	maxWaitMs := 20000 // 20 seconds max
 	for elapsed := 0; elapsed < maxWaitMs; elapsed += 200 {
 		time.Sleep(200 * time.Millisecond)
 		chromedp.Run(bookingCtx, chromedp.Evaluate(`document.querySelectorAll('.single-trip-wrapper').length > 0`, &hasResults))
@@ -335,7 +453,7 @@ func bookSeatsInExistingTab(ctx context.Context, trainName, seatClass, searchUrl
 	log.Println("PAGE LOADED! Running seat selection JS...")
 
 	// Execute seat holding JS
-	jsCode := buildSeatHoldingJS(trainName, seatClass, 3)
+	jsCode := buildSeatHoldingJS(trainName, seatClass, 250)
 	chromedp.Run(bookingCtx, chromedp.Evaluate(jsCode, nil))
 
 	// Poll for seat selection completion with faster polling (200ms intervals)
@@ -409,12 +527,12 @@ func getRandomDelay() time.Duration {
 	return time.Duration(delay) * time.Second
 }
 
-func buildSeatHoldingJS(trainName, selectedClass string, holdDurationMinutes int) string {
+func buildSeatHoldingJS(trainName, selectedClass string, holdDurationSeconds int) string {
 	return `(() => {
    	console.log("Starting seat holding process...");
    	let heldSeats = [];
-   	let holdInterval;
    	let isHolding = false;
+   	let stopRequested = false;
 
    	function trackSelectedSeats() {
    		const selectedSeatElements = document.querySelectorAll('.btn-seat.seat-selected, [class*="seat"][class*="selected"]');
@@ -429,29 +547,88 @@ func buildSeatHoldingJS(trainName, selectedClass string, holdDurationMinutes int
    		return heldSeats.length > 0;
    	}
 
-   	function toggleSeats(hold = true) {
-   		heldSeats.forEach(seatInfo => {
+   	function sleep(ms) {
+   		return new Promise(resolve => setTimeout(resolve, ms));
+   	}
+
+   	function getTimeLog() {
+   		const now = new Date();
+   		const day = now.getDate();
+   		const month = now.toLocaleString('default', { month: 'long' });
+   		const hours = now.getHours();
+   		const minutes = String(now.getMinutes()).padStart(2, '0');
+   		const ampm = hours >= 12 ? 'pm' : 'am';
+   		const h = hours % 12 || 12;
+   		return day + ' ' + month + ', ' + h + ':' + minutes + ' ' + ampm;
+   	}
+
+   	async function toggleSeats(hold) {
+   		console.log((hold ? "Re-selecting" : "Unselecting") + " " + heldSeats.length + " seats...");
+   		for (let i = 0; i < heldSeats.length; i++) {
+   			if (stopRequested) return;
    			try {
-   				let el = document.querySelector(seatInfo.selector);
-   				if (el && !el.disabled) el.click();
-   			} catch (e) {}
-   		});
+   				let el = document.querySelector(heldSeats[i].selector);
+   				if (el && !el.disabled) {
+   					el.click();
+   					console.log((hold ? "Re-selected" : "Unselected") + " seat " + (i+1) + "/" + heldSeats.length + ":", heldSeats[i].id);
+   				} else {
+   					console.log("Seat not found or disabled:", heldSeats[i].id);
+   				}
+   			} catch (e) {
+   				console.error("Error toggling seat:", heldSeats[i].id, e);
+   			}
+   			// Always wait between seats (except after last one)
+   			if (i < heldSeats.length - 1) {
+   				await sleep(300);
+   			}
+   		}
+   		console.log((hold ? "Re-selection" : "Unselection") + " complete");
+   	}
+
+   	async function holdCycle() {
+   		if (stopRequested) return;
+   		
+   		console.log("--- Hold cycle starting [" + getTimeLog() + "] ---");
+   		
+   		// Unselect all seats
+   		await toggleSeats(false);
+   		
+   		if (stopRequested) return;
+   		
+   		// Wait 1.5 seconds
+   		console.log("Waiting 1.5s before re-selecting...");
+   		await sleep(1500);
+   		
+   		if (stopRequested) return;
+   		
+   		// Re-select all seats
+   		await toggleSeats(true);
+   		
+   		console.log("--- Hold cycle complete [" + getTimeLog() + "] ---");
+   		
+   		// Schedule next cycle
+   		if (!stopRequested) {
+   			const cycleInterval = ` + fmt.Sprintf("%d", holdDurationSeconds) + ` * 1000;
+   			console.log("Next cycle in " + (cycleInterval/1000) + " seconds");
+   			setTimeout(holdCycle, cycleInterval);
+   		}
    	}
 
    	function startHoldCycle() {
    		if (isHolding) return;
    		isHolding = true;
-   		const cycleInterval = ` + fmt.Sprintf("%d", holdDurationMinutes) + ` * 60 * 1000;
-   		holdInterval = setInterval(() => {
-   			toggleSeats(false);
-   			setTimeout(() => toggleSeats(true), 1000);
-   		}, cycleInterval);
-   		window.stopSeatHolding = () => {
-   			if (holdInterval) clearInterval(holdInterval);
+   		stopRequested = false;
+   		const cycleInterval = ` + fmt.Sprintf("%d", holdDurationSeconds) + ` * 1000;
+   		console.log("Seat holding started. First cycle in " + (cycleInterval/1000) + " seconds");
+   		// Start first cycle after the interval
+   		setTimeout(holdCycle, cycleInterval);
+   		
+   		window.stopSeatHolding = async () => {
+   			console.log("Stopping seat holding...");
+   			stopRequested = true;
    			isHolding = false;
-   			toggleSeats(false);
+   			await toggleSeats(false);
    		};
-   		console.log("Seat holding started.");
    	}
 
    	// Fast polling - checks every 50ms, exits immediately when found
@@ -528,31 +705,54 @@ func buildSeatHoldingJS(trainName, selectedClass string, holdDurationMinutes int
    			if (!seats) throw new Error("No seats found");
    			console.log("Found " + seats.length + " seats");
 
-   			// Click seats - first seat fast, 300 mili second delay before consecutive seats
+			// Log all seat states
+			const allSeats = document.querySelectorAll('.btn-seat:not(.seat-hidden)');
+			const seatLog = { available: [], booked: [], inProgress: [] };
+			
+			allSeats.forEach(btn => {
+				const title = btn.getAttribute('title');
+				if (!title) return;
+				if (btn.classList.contains('seat-available'))       seatLog.available.push(title);
+				else if (btn.classList.contains('seat-booked'))     seatLog.booked.push(title);
+				else if (btn.classList.contains('seat-in-progress')) seatLog.inProgress.push(title);
+			});
+			
+			console.log("Available seats:", seatLog.available);
+			console.log("Booked seats:", seatLog.booked);
+			console.log("In-progress seats:", seatLog.inProgress);
+
+   			// Click seats - first seat fast, 300ms delay before consecutive seats
    			const seatCount = parseInt("` + strconv.Itoa(int(arguments.SEAT_COUNT)) + `");
    			const goTowards = "` + arguments.SEAT_FACE + `".includes("Towards");
    			let current = goTowards ? 1 : 100;
    			const inc = goTowards ? 1 : -1;
    			let selected = 0;
+   			const isBerth = ["AC_B", "F_BERTH"].includes("` + selectedClass + `");
 
    			for (let i = 0; i < 100 && selected < seatCount; i++) {
-   				const sel = '.btn-seat.seat-available[title="' + coachName + '-' + current + '"]';
+   				const seatTitle = isBerth
+   					? coachName + '-' + (current % 2 === 1 ? 'LO' : 'UP') + '-' + current
+   					: coachName + '-' + current;
+   				const sel = '.btn-seat.seat-available[title="' + seatTitle + '"]';
    				const btn = document.querySelector(sel);
    				if (btn) {
-   					// Wait 300 mili second before clicking 2nd, 3rd, 4th... seats (not first)
+   					// Wait 300ms before clicking 2nd, 3rd, 4th... seats (not first)
    					if (selected > 0) {
-   						await new Promise(r => setTimeout(r, 300));
+   						await new Promise(r => setTimeout(r, 600));
    					}
    					btn.click();
    					selected++;
-   					console.log("Clicked seat " + current + " (" + selected + "/" + seatCount + ")");
+   					console.log("Clicked seat " + seatTitle + " (" + selected + "/" + seatCount + ")");
    				}
    				current += inc;
    			}
 
    			console.log("Selected " + selected + " seats");
 
-   			// Immediately track and set result
+   			// Wait a bit for UI to update, then track
+   			await new Promise(r => setTimeout(r, 500));
+
+   			// Track and set result
    			if (trackSelectedSeats()) {
    				window.selectedSeatDetails = {
    					coach: coachName,
@@ -561,6 +761,8 @@ func buildSeatHoldingJS(trainName, selectedClass string, holdDurationMinutes int
    				};
    				console.log("Done! Seats:", window.selectedSeatDetails.seats);
    				startHoldCycle();
+   			} else {
+   				console.error("Failed to track selected seats!");
    			}
 
    		} catch (error) {
